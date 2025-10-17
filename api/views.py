@@ -7,9 +7,15 @@ from drf_yasg.utils import swagger_auto_schema
 from drf_yasg import openapi
 import requests
 from decimal import Decimal
+import logging
+from django.core.cache import cache
+from datetime import datetime
 
 from .models import Portfolio, Asset
 from .serializers import UserSerializer, PortfolioSerializer, AssetSerializer
+
+# Configure logger
+logger = logging.getLogger(__name__)
 
 
 class UserRegistrationView(generics.CreateAPIView):
@@ -142,6 +148,7 @@ class PortfolioDetailView(generics.RetrieveUpdateAPIView):
 
         # If no assets, return portfolio without price data
         if not assets.exists():
+            logger.info(f"Portfolio {portfolio.id} for user {request.user.username} has no assets")
             serializer = self.get_serializer(portfolio)
             return Response({
                 'portfolio': serializer.data,
@@ -152,57 +159,117 @@ class PortfolioDetailView(generics.RetrieveUpdateAPIView):
 
         # Collect unique CoinGecko IDs
         coingecko_ids = ','.join(set(asset.coingecko_id for asset in assets))
-
-        # Fetch live prices from CoinGecko API
-        try:
+        
+        # Check cache first (cache for 60 seconds to avoid rate limiting)
+        cache_key = f"coingecko_prices_{coingecko_ids}"
+        cached_prices = cache.get(cache_key)
+        
+        if cached_prices:
+            logger.info(f"Using cached prices for {coingecko_ids}")
+            price_data = cached_prices
+        else:
+            # Fetch live prices from CoinGecko API
             coingecko_url = f"https://api.coingecko.com/api/v3/simple/price?ids={coingecko_ids}&vs_currencies=usd"
-            response = requests.get(coingecko_url, timeout=10)
-            response.raise_for_status()
-            price_data = response.json()
-
-            # Calculate asset values and total portfolio value
-            total_value = Decimal('0')
-            asset_details = []
-
-            for asset in assets:
-                current_price = price_data.get(asset.coingecko_id, {}).get('usd', 0)
-                asset_value = Decimal(str(current_price)) * asset.quantity
-                total_value += asset_value
-
-                asset_details.append({
-                    'id': asset.id,
-                    'coingecko_id': asset.coingecko_id,
-                    'symbol': asset.symbol,
-                    'quantity': str(asset.quantity),
-                    'current_price_usd': current_price,
-                    'total_value_usd': float(asset_value)
-                })
-
-            serializer = self.get_serializer(portfolio)
             
-            return Response({
-                'portfolio': serializer.data,
-                'total_portfolio_value': float(total_value),
-                'currency': 'usd',
-                'assets_with_prices': asset_details,
-                'price_data': price_data
+            logger.info(f"Fetching live prices from CoinGecko API for: {coingecko_ids}")
+            logger.debug(f"CoinGecko API URL: {coingecko_url}")
+            
+            try:
+                response = requests.get(coingecko_url, timeout=10)
+                response.raise_for_status()
+                price_data = response.json()
+                
+                # Cache the response
+                cache.set(cache_key, price_data, 60)  # Cache for 60 seconds
+                
+                logger.info(f"Successfully fetched prices from CoinGecko: {price_data}")
+                
+            except requests.exceptions.Timeout:
+                logger.error(f"CoinGecko API timeout for user {request.user.username}")
+                serializer = self.get_serializer(portfolio)
+                return Response({
+                    'portfolio': serializer.data,
+                    'error': 'Request timeout',
+                    'message': 'CoinGecko API is taking too long to respond. Please try again later.'
+                }, status=status.HTTP_504_GATEWAY_TIMEOUT)
+                
+            except requests.exceptions.HTTPError as e:
+                logger.error(f"CoinGecko API HTTP error: {e.response.status_code} - {e.response.text}")
+                serializer = self.get_serializer(portfolio)
+                
+                if e.response.status_code == 429:
+                    return Response({
+                        'portfolio': serializer.data,
+                        'error': 'Rate limit exceeded',
+                        'message': 'CoinGecko API rate limit reached. Please try again in a few minutes.'
+                    }, status=status.HTTP_429_TOO_MANY_REQUESTS)
+                
+                return Response({
+                    'portfolio': serializer.data,
+                    'error': f'CoinGecko API error: {e.response.status_code}',
+                    'message': 'Unable to fetch live prices. Portfolio data returned without prices.'
+                }, status=status.HTTP_200_OK)
+                
+            except requests.exceptions.ConnectionError:
+                logger.error(f"CoinGecko API connection error for user {request.user.username}")
+                serializer = self.get_serializer(portfolio)
+                return Response({
+                    'portfolio': serializer.data,
+                    'error': 'Connection failed',
+                    'message': 'Unable to connect to CoinGecko API. Please check your internet connection.'
+                }, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+                
+            except requests.exceptions.RequestException as e:
+                logger.error(f"CoinGecko API request exception: {str(e)}")
+                serializer = self.get_serializer(portfolio)
+                return Response({
+                    'portfolio': serializer.data,
+                    'error': 'API request failed',
+                    'message': f'Error communicating with CoinGecko API: {str(e)}'
+                }, status=status.HTTP_200_OK)
+                
+            except Exception as e:
+                logger.exception(f"Unexpected error fetching CoinGecko prices: {str(e)}")
+                return Response({
+                    'error': 'Internal server error',
+                    'message': 'An unexpected error occurred while processing your request.'
+                }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        # Calculate asset values and total portfolio value
+        total_value = Decimal('0')
+        asset_details = []
+
+        for asset in assets:
+            current_price = price_data.get(asset.coingecko_id, {}).get('usd', 0)
+            
+            if current_price == 0:
+                logger.warning(f"No price data found for {asset.coingecko_id}")
+            
+            asset_value = Decimal(str(current_price)) * asset.quantity
+            total_value += asset_value
+
+            asset_details.append({
+                'id': asset.id,
+                'coingecko_id': asset.coingecko_id,
+                'symbol': asset.symbol,
+                'quantity': str(asset.quantity),
+                'current_price_usd': current_price,
+                'total_value_usd': float(asset_value)
             })
 
-        except requests.exceptions.RequestException as e:
-            # Handle API errors gracefully
-            serializer = self.get_serializer(portfolio)
-            return Response({
-                'portfolio': serializer.data,
-                'error': 'Unable to fetch live prices from CoinGecko',
-                'details': str(e),
-                'message': 'Portfolio data returned without live prices'
-            }, status=status.HTTP_200_OK)
-
-        except Exception as e:
-            return Response({
-                'error': 'An unexpected error occurred',
-                'details': str(e)
-            }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        serializer = self.get_serializer(portfolio)
+        
+        logger.info(f"Portfolio {portfolio.id} total value: ${float(total_value)}")
+        
+        return Response({
+            'portfolio': serializer.data,
+            'total_portfolio_value': float(total_value),
+            'currency': 'usd',
+            'assets_with_prices': asset_details,
+            'price_data': price_data,
+            'fetched_at': datetime.now().isoformat(),
+            'data_source': 'cached' if cached_prices else 'live_api'
+        })
 
 
 class AssetCreateView(generics.ListCreateAPIView):
